@@ -1,17 +1,17 @@
-<h1 align="center">Grok Wear 0.8.2-pw</h1>
+<h1 align="center">Grok Wear</h1>
 
-This branch includes [PW changes for the OPPO Watch X](docs/PW.md). Build this branch for the custom APK. The download below is the upstream release.
+<p align="center"><em>Personal fork (0.9.0-pw) based on upstream v0.9.0 — see <a href="docs/PW.md">docs/PW.md</a> for additions and on-watch updates.</em></p>
 
 <p align="center">Talk to your Grok Bots from your wrist. Pick up the same chat on your phone.</p>
 
 <p align="center">
-  <img src="docs/media/screenshot-bots.png" width="29%" alt="Bot list with Research Bot working">
-  <img src="docs/media/screenshot-call.png" width="34%" alt="Voice call with Main Bot and microphone and hang-up controls">
-  <img src="docs/media/screenshot-bot-page.png" width="29%" alt="Notes Bot answering a question about the next meeting">
+  <img src="docs/media/screenshot-bots.png" width="29%" alt="Home showing Main Bot, with chat, Bot list, call and settings buttons">
+  <img src="docs/media/screenshot-call.png" width="34%" alt="Voice call with Main Bot, with mute, audio and hang-up buttons">
+  <img src="docs/media/screenshot-bot-page.png" width="29%" alt="Chat with a Bot drafting a summary">
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/maplenk/grok-wear/releases/latest">Download upstream APK</a></strong> ·
+  <strong><a href="https://github.com/maplenk/grok-wear/releases/latest">Download APK</a></strong> ·
   <a href="docs/INSTALL.md">Install on your watch</a> ·
   <a href="docs/GUIDE.md">User guide</a> ·
   <a href="PRIVACY.md">Privacy</a>
@@ -25,7 +25,7 @@ This branch includes [PW changes for the OPPO Watch X](docs/PW.md). Build this b
 
 1. [Install the APK](docs/INSTALL.md) over Wi-Fi. Allow about ten minutes for the first install with a computer.
 2. Tap **Sign in** on the watch. Scan the QR code with your phone and approve the sign-in in your browser.
-3. Pick a Bot. Tap **Talk** for a hands-free call or **Message** to dictate or type a question. You can review the text before sending.
+3. Turn the crown or swipe up to pick a Bot. Tap the phone button for a hands-free call, or open the chat to dictate or type a question. You can review the text before sending.
 
 ## What you can do from your wrist
 
@@ -39,7 +39,7 @@ This branch includes [PW changes for the OPPO Watch X](docs/PW.md). Build this b
 
 This is an experimental client. It talks to Grok Bot's **private, undocumented client API**, reconstructed from the official apps. That API can change or break without notice, and using it may not be permitted by xAI's terms. Use it at your own risk, with an account you are responsible for.
 
-- Calls end after five minutes. A dropped connection is redialled automatically for up to about two minutes.
+- Calls have no time limit. One where nobody has spoken for ten minutes ends by itself, to spare the battery. A dropped connection is redialled automatically for up to about two minutes.
 - The watch needs its own internet connection (Wi-Fi or LTE).
 - While Grok Wear is the watch's assistant, "Hey Google" and the watch's own assistant don't answer; choose another assistant in watch settings to switch back.
 - Reply alerts cover messages sent from the watch, for up to ten minutes after sending. Grok Bot's own push notifications go to its phone app only; Wear OS can mirror those to the watch, but tapping them opens the phone.
@@ -82,7 +82,31 @@ adb shell am start -n si.zya.grokwear/.MainActivity --ez ui_preview true --es pr
 [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 
-Thanks to everyone who has contributed code, including [@luinbytes](https://github.com/luinbytes) (crown volume, muted calls) and [@hypernova256](https://github.com/hypernova256) (the Material 3 redesign, the full-screen Bot face in calls, desktop sidebar sections with folding and hiding, Reply and Talk on reply alerts, Match watch sound, the Tile and Talk complication, quick replies, silent replies and their reading pace, swipe back over text and buttons, CI, and memory and speed fixes).
+## Thanks
+
+Grok Wear is better for everyone who wrote code, tested it on their watch, reported a bug or suggested an idea. Each release's notes thank the people who helped with it, and the app lists everyone in Settings → About.
+
+<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->
+<!-- prettier-ignore-start -->
+<!-- markdownlint-disable -->
+<table>
+  <tbody>
+    <tr>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/hypernova256"><img src="https://avatars.githubusercontent.com/u/82194984?v=4?s=64" width="64px;" alt="Nova"/><br /><sub><b>Nova</b></sub></a><br /><a href="https://github.com/maplenk/grok-wear/commits?author=hypernova256" title="Code">💻</a> <a href="#design-hypernova256" title="Design">🎨</a> <a href="https://github.com/maplenk/grok-wear/commits?author=hypernova256" title="Documentation">📖</a> <a href="https://github.com/maplenk/grok-wear/commits?author=hypernova256" title="Tests">⚠️</a> <a href="#infra-hypernova256" title="Infrastructure (Hosting, Build-Tools, etc)">🚇</a> <a href="https://github.com/maplenk/grok-wear/issues?q=author%3Ahypernova256" title="Bug reports">🐛</a> <a href="#ideas-hypernova256" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/luinbytes"><img src="https://avatars.githubusercontent.com/u/42706009?v=4?s=64" width="64px;" alt="luinbytes"/><br /><sub><b>luinbytes</b></sub></a><br /><a href="https://github.com/maplenk/grok-wear/commits?author=luinbytes" title="Code">💻</a> <a href="#ideas-luinbytes" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/AnushreeKasturi"><img src="https://avatars.githubusercontent.com/u/219416439?v=4?s=64" width="64px;" alt="anux"/><br /><sub><b>anux</b></sub></a><br /><a href="https://github.com/maplenk/grok-wear/commits?author=AnushreeKasturi" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/PWBotes"><img src="https://avatars.githubusercontent.com/u/6039925?v=4?s=64" width="64px;" alt="PWBotes"/><br /><sub><b>PWBotes</b></sub></a><br /><a href="https://github.com/maplenk/grok-wear/commits?author=PWBotes" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/dotgva"><img src="https://avatars.githubusercontent.com/u/113857591?v=4?s=64" width="64px;" alt="DG⚡️𝕏"/><br /><sub><b>DG⚡️𝕏</b></sub></a><br /><a href="https://github.com/maplenk/grok-wear/issues?q=author%3Adotgva" title="Bug reports">🐛</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/hyung73-cloud"><img src="https://avatars.githubusercontent.com/u/272755926?v=4?s=64" width="64px;" alt="hyung73-cloud"/><br /><sub><b>hyung73-cloud</b></sub></a><br /><a href="#ideas-hyung73-cloud" title="Ideas, Planning, & Feedback">🤔</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/BBollhalder"><img src="https://avatars.githubusercontent.com/u/368594513?v=4?s=64" width="64px;" alt="BBollhalder"/><br /><sub><b>BBollhalder</b></sub></a><br /><a href="https://github.com/maplenk/grok-wear/issues?q=author%3ABBollhalder" title="Bug reports">🐛</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- markdownlint-restore -->
+<!-- prettier-ignore-end -->
+
+<!-- ALL-CONTRIBUTORS-LIST:END -->
 
 ## License
 

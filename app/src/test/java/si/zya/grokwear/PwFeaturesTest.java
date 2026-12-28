@@ -6,6 +6,15 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class PwFeaturesTest {
+    private static byte[] tone(int amplitude,int samples){
+        byte[] b=new byte[samples*2];
+        for(int i=0;i<samples;i++){
+            int v=(int)Math.round(amplitude*Math.sin(i*2*Math.PI*440/24000));
+            b[2*i]=(byte)v;b[2*i+1]=(byte)(v>>8);
+        }
+        return b;
+    }
+
     @Test public void identicalTextDoesNotMatchAnotherNonce()throws Exception {
         JSONObject first=new JSONObject().put("role","user").put("clientNonce","first").put("text","OK").put("atMs",5000);
         JSONArray entries=new JSONArray().put(first).put(new JSONObject().put("role","assistant"));
@@ -15,37 +24,79 @@ public class PwFeaturesTest {
         assertTrue(ChatSync.found(entries,"first","OK",5000,true));
         assertFalse(ChatSync.found(entries,"first","OK",500000,true));
     }
-    @Test public void partialUpdatesPreserveNameAndAvatar()throws Exception {
-        JSONObject b=new JSONObject().put("name","Bot").put("avatarColor","blue").put("awaiting",true);
+
+    @Test public void partialUpdatesPreserveNameAndAvatarWhileClearingTransientKeys()throws Exception {
+        JSONObject b=new JSONObject()
+            .put("name","Bot")
+            .put("avatarShape","orb")
+            .put("avatarColor","blue")
+            .put("awaiting",true)
+            .put("hiddenFromSidebar",true);
         assertTrue(ChatSync.mergeBotRow(b,new JSONObject().put("name","").put("unreadCount",2)));
-        assertEquals("Bot",b.getString("name"));assertEquals("blue",b.getString("avatarColor"));assertFalse(b.has("awaiting"));
+        assertEquals("Bot",b.getString("name"));
+        assertEquals("orb",b.getString("avatarShape"));
+        assertEquals("blue",b.getString("avatarColor"));
+        assertEquals(2,b.getInt("unreadCount"));
+        assertFalse(b.has("awaiting"));
+        assertFalse(b.has("hiddenFromSidebar"));
+        // Setting hiddenFromSidebar to true is detected as a visible change.
+        assertTrue(ChatSync.mergeBotRow(b,new JSONObject().put("unreadCount",2).put("hiddenFromSidebar",true)));
+        assertTrue(b.getBoolean("hiddenFromSidebar"));
     }
-    @Test public void boostOnlyOnWatchMedia(){
-        assertTrue(NativeAudio.shouldBoostVoice(new int[]{2},true,900));
-        assertFalse(NativeAudio.shouldBoostVoice(new int[]{2,8},true,900));
-        assertFalse(NativeAudio.shouldBoostVoice(new int[]{2},false,900));
-        assertFalse(NativeAudio.shouldBoostVoice(new int[]{2},true,0));
+
+    @Test public void micGainModesBehaveCorrectly(){
+        // Default AUTO matches upstream PREAMP/MAX_GAIN.
+        MicGain auto=new MicGain();
+        assertEquals(MicGain.PREAMP,auto.gain(),0.0001);
+
+        // OFF passes PCM through unmodified at 1x gain.
+        MicGain off=new MicGain(MicGain.OFF);
+        assertEquals(1.0,off.gain(),0.0001);
+        byte[] sample=tone(300,1024);
+        byte[] copy=sample.clone();
+        off.process(sample,sample.length,true);
+        assertArrayEquals(copy,sample);
+        assertEquals(1.0,off.gain(),0.0001);
+
+        // HIGH starts at 8x and can climb above AUTO's 12x cap on quiet speech between quiet pauses.
+        MicGain high=new MicGain(MicGain.HIGH);
+        assertEquals(8.0,high.gain(),0.0001);
+        for(int burst=0;burst<6;burst++){
+            high.process(tone(10,1024),2048,true);
+            for(int i=0;i<20;i++)high.process(tone(200,1024),2048,true);
+        }
+        assertTrue("high gain "+high.gain(),high.gain()>MicGain.MAX_GAIN&&high.gain()<=20.0001);
     }
-    @Test public void echoGateOnlyWhileAudibleOnSpeaker(){
-        assertTrue(NativeAudio.suppressEcho(false,true,false,true));
-        assertFalse(NativeAudio.suppressEcho(true,true,false,true));
-        assertFalse(NativeAudio.suppressEcho(false,false,false,true));
-        assertFalse(NativeAudio.suppressEcho(false,true,true,true));
-        assertFalse(NativeAudio.suppressEcho(false,true,false,false));
+
+    @Test public void voiceBoostSettingsAndSoftwareFallbackWork(){
+        assertEquals(0,MicSource.voiceBoostMb(MicSource.VOICE_NORMAL));
+        assertEquals(NativeAudio.VOICE_BOOST_MB,MicSource.voiceBoostMb(MicSource.VOICE_LOUD));
+        assertEquals(1500,MicSource.voiceBoostMb(MicSource.VOICE_MAX));
+        assertEquals(NativeAudio.VOICE_BOOST_MB,MicSource.voiceBoostMb(99));
+
+        assertTrue(NativeAudio.shouldBoostVoice(true,1000));
+        assertFalse(NativeAudio.shouldBoostVoice(false,1000));
+        assertFalse(NativeAudio.shouldBoostVoice(true,0));
+
+        byte[] quiet=tone(2000,256);
+        int before=MicSource.peak(quiet,quiet.length);
+        NativeAudio.boostPcm(quiet,0,quiet.length,3.16);
+        int after=MicSource.peak(quiet,quiet.length);
+        assertTrue("boosted peak "+after+" vs "+before,after>before*2&&after<=32767);
     }
-    @Test public void interruptedSpeechUsesWholeWords(){
-        assertEquals("",NativeVoiceSession.heardPrefix("hello there",0));
-        assertEquals("hello [interrupted]",NativeVoiceSession.heardPrefix("hello there",0.6));
-        assertEquals("",NativeVoiceSession.heardPrefix("hello there",Double.NaN));
+
+    @Test public void echoGateRespectsVoiceInterrupt(){
+        assertTrue(NativeAudio.suppressEcho(false,true,true,false,0));
+        assertTrue(NativeAudio.suppressEcho(false,true,true,false,MicSource.ECHO_TAIL_MS-1));
+        assertFalse(NativeAudio.suppressEcho(false,true,true,false,MicSource.ECHO_TAIL_MS));
+        assertFalse("voice interrupt disables raw echo gate",NativeAudio.suppressEcho(true,true,true,false,0));
+        assertFalse("headset never gates",NativeAudio.suppressEcho(false,true,false,false,0));
+        assertFalse("silent replies never gate",NativeAudio.suppressEcho(false,true,true,true,0));
+        assertFalse("call mic never gates",NativeAudio.suppressEcho(false,false,true,false,0));
     }
-    @Test public void reconnectIsBounded(){
-        assertEquals(0,NetBackoff.voice(0,1000,false,1));
-        assertEquals(0,NetBackoff.voice(7,1000,true,1));
-        assertEquals(10000,NetBackoff.voice(20,1000,false,1));
-        assertEquals(500,NetBackoff.voice(1,1000,false,0));
-    }
+
     @Test public void upstreamVersionsIgnorePwSuffix(){
-        assertEquals("",UpdateCheck.newer("v0.8.2","0.8.2-pw"));
-        assertEquals("0.8.3",UpdateCheck.newer("v0.8.3","0.8.2-pw"));
+        assertEquals("",UpdateCheck.newer("v0.9.0","0.9.0-pw"));
+        assertEquals("0.9.1",UpdateCheck.newer("v0.9.1","0.9.0-pw"));
     }
 }

@@ -19,6 +19,8 @@ final class EventStream {
     interface Listener {
         /** identity is the account ("account_key/auth_generation") the stream was opened for. */
         void bot(String identity,JSONObject row);
+        /** A batch of Bot rows from one frame (for example a snapshot); default dispatches each to bot(). */
+        default void bots(String identity,java.util.List<JSONObject> rows){for(JSONObject row:rows)bot(identity,row);}
         void entry(String identity,String botId,JSONObject entry);
         /** The stream opened; after a gap (again) events may have been missed, so read once the usual way. */
         default void connected(String identity,boolean again){}
@@ -30,6 +32,7 @@ final class EventStream {
     static final String CHANNELS="transcript,agent-upserted,tray,voice-call-nudge";
     // Leaving the app for the message picker or a permission dialog shouldn't drop and redial the stream.
     private static final long LINGER_MS=20000;
+    private static final long[] BACKOFF={1000,2000,5000,10000,30000,60000};
     private static final Set<Listener> LISTENERS=new CopyOnWriteArraySet<>();
     private static final Handler MAIN=new Handler(Looper.getMainLooper());
     private static final Object WAKE=new Object();
@@ -65,7 +68,8 @@ final class EventStream {
         okhttp3.Call call=live;if(call!=null)call.cancel();kick();ServerEvents.stop();
     }
     private static synchronized boolean current(long mine){return running&&generation==mine;}
-    private static synchronized void stopSignedOut(long mine){if(!current(mine))return;running=false;generation++;open=false;identityNow="";unwatchNetwork();}
+    // The server stream stops too, as in stopIfIdle: its thread would otherwise check the vault every minute until the process ends.
+    private static synchronized void stopSignedOut(long mine){if(!current(mine))return;running=false;generation++;open=false;identityNow="";unwatchNetwork();ServerEvents.stop();}
     // A thread from a stopped stream can still be finishing while a new one runs: only the current one
     // publishes its call and state, and a thread only ever clears its own call.
     private static synchronized void claim(long mine,okhttp3.Call call){if(current(mine))live=call;else call.cancel();}
@@ -97,7 +101,9 @@ final class EventStream {
                     if(event.kind.equals("tray")&&!UsageTrays.ALL.apply(account,event))return true;
                     MAIN.post(()->{if(!current(mine))return;
                         // Read on another device: the watch's notice for that Bot goes too.
-                        if(event.kind.equals("bot"))ReplyAlertService.viewed(app,event.value);
+                        if(event.kind.equals("bot")){ReplyAlertService.viewed(app,event.value);
+                            // A server Bot's waiting state comes from the server's stream (ServerEvents), not this copy.
+                            if(!GrokCore.SERVER_HARNESS.equals(event.value.optString("harness")))NeedsFace.live(app,account,java.util.Collections.singletonList(event.value));}
                         for(Listener l:LISTENERS){if(event.kind.equals("bot"))l.bot(account,event.value);
                             else if(event.kind.equals("tray"))l.usage(account,event.value.optJSONObject("tray"));
                             else if(event.kind.equals("nudge"))l.nudge(account,event.value);else l.entry(account,event.botId,event.value);}});
@@ -114,7 +120,7 @@ final class EventStream {
             android.util.Log.i("GrokWearEvents","events_end after_ms="+(SystemClock.elapsedRealtime()-began)+" cause="+(stopping?"stopped":ended));
             if(stopping)return;
             if(SystemClock.elapsedRealtime()-began>60000)failures[0]=0;
-            pause(NetBackoff.delay(failures[0]++,1000,60000,2,Math.random()));
+            pause(BACKOFF[Math.min(failures[0]++,BACKOFF.length-1)]);
         }
     }
     private static final java.util.concurrent.ExecutorService TRAYS=java.util.concurrent.Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"grok-trays");t.setDaemon(true);return t;});

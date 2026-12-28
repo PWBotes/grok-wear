@@ -1,39 +1,46 @@
 package si.zya.grokwear;
 
 /**
- * Digital gain for raw (non-call) microphone sources, applied in place to 16-bit little-endian mono PCM
- * before it reaches the session and the level meter. Some watches (OPPO Watch X) record speech near
- * -45 dBFS from the voice-recognition and plain mic sources, too quiet for server VAD to start a turn.
+ * Digital gain for the raw microphone sources (MicSource), applied in place to 16-bit little-endian mono PCM before
+ * it reaches the session. Some watches (an OPPO Watch X, a OnePlus Watch 3) record speech near -45 dBFS from those
+ * sources, too quiet for Grok's voice detection to start a turn.
  *
- * A fixed preamp, then slow automatic gain toward a target speech RMS: fast attack when speech is loud,
- * slow release. Gain only rises on frames well above the tracked noise floor, and is capped so the noise
- * floor isn't lifted past NOISE_CEILING. A soft knee then a hard clamp keep samples from wrapping around.
+ * A fixed preamp, then slow automatic gain toward a target speech level: it backs off fast when speech is loud and
+ * rises slowly. Gain only rises on frames well above the tracked noise floor, and is capped so the noise floor isn't
+ * lifted past NOISE_CEILING. A soft knee, then a hard clamp, keep samples from wrapping around.
  * Not thread-safe: the capture thread owns it.
+ *
+ * Adapted from PWBotes' OPPO Watch X build (github.com/PWBotes/grok-wear).
  */
 final class MicGain {
     static final int AUTO=0,OFF=1,HIGH=2;
-    static final double TARGET_RMS=3500,GATE_RMS=40,NOISE_CEILING=600,KNEE=24000,FULL=32767;
+    static final double TARGET_RMS=3500,GATE_RMS=40,NOISE_CEILING=600,KNEE=24000,FULL=32767,PREAMP=4,MAX_GAIN=12;
     private static final double ATTACK=0.5,RELEASE=0.02;
-    final int mode; final double preamp,maxGain;
+    private final double preamp,maxGain;
+    private final boolean off;
     private double gain,noiseFloor=-1;
-    /** Last frame's statistics, before and after gain. */
+    /** The last frame's peak before and after gain, and its sums of squares, for tests and the call's summary. */
     int prePeak,postPeak; double preSumSq,postSumSq; int samples;
 
+    MicGain(){this(AUTO);}
     MicGain(int mode){
-        this.mode=mode;
-        preamp=mode==OFF?1:mode==HIGH?8:4;
-        maxGain=mode==OFF?1:mode==HIGH?20:12;
+        int m=validMode(mode);
+        off=m==OFF;
+        preamp=m==HIGH?8:off?1:PREAMP;
+        maxGain=m==HIGH?20:off?1:MAX_GAIN;
         gain=preamp;
     }
+    static int validMode(int mode){return mode==OFF||mode==HIGH?mode:AUTO;}
+
     double gain(){return gain;}
     double noiseFloor(){return noiseFloor<0?0:noiseFloor;}
 
-    /** Updates frame stats; applies gain only when enabled (else the frame passes through unchanged). */
+    /** Measures the frame, then applies gain when enabled; a frame that isn't is left as it was, and gain holds. */
     void process(byte[] pcm,int length,boolean enabled){
         samples=length/2;prePeak=0;preSumSq=0;
         for(int i=0;i+1<length;i+=2){int v=(short)((pcm[i]&255)|(pcm[i+1]<<8));preSumSq+=(double)v*v;if(Math.abs(v)>prePeak)prePeak=Math.abs(v);}
         double rms=samples>0?Math.sqrt(preSumSq/samples):0;
-        if(!enabled||mode==OFF||samples==0){postPeak=prePeak;postSumSq=preSumSq;return;}
+        if(!enabled||off||samples==0){postPeak=prePeak;postSumSq=preSumSq;return;}
         // Noise floor: drops at once to a quieter frame, creeps up slowly.
         if(noiseFloor<0||rms<noiseFloor)noiseFloor=rms;else noiseFloor+=(rms-noiseFloor)*0.005;
         double from=gain,to=gain;
@@ -42,12 +49,13 @@ final class MicGain {
         double limit=Math.min(maxGain,ceiling);
         if(rms>0){
             double desired=Math.max(1,Math.min(limit,TARGET_RMS/rms));
-            if(desired<gain)to=gain+(desired-gain)*ATTACK;          // loud: back off quickly
-            else if(speech)to=gain+(desired-gain)*RELEASE;            // quiet speech: rise slowly
+            if(desired<gain)to=gain+(desired-gain)*ATTACK;          // Loud: back off quickly.
+            else if(speech)to=gain+(desired-gain)*RELEASE;          // Quiet speech: rise slowly.
         }
         if(to>limit&&to>from)to=Math.max(from,limit);
         gain=to;
         postPeak=0;postSumSq=0;
+        // The gain ramps across the frame, so a change never clicks.
         for(int i=0,k=0;i+1<length;i+=2,k++){
             double g=from+(to-from)*k/samples;
             int out=clip(((short)((pcm[i]&255)|(pcm[i+1]<<8)))*g);

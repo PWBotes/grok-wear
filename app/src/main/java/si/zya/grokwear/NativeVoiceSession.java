@@ -41,13 +41,24 @@ public final class NativeVoiceSession {
         void onFailure(String safeError);
         default void onDisconnected(String safeError){onFailure(safeError);}
         void onReady();
-        default double heardFraction(){return 0;}
         default boolean hasUnheardReplyAudio(){return false;}
     }
     private static final long MAX_QUEUE=256L*1024;
     private static final int MAX_EVENT=512*1024;
     // The tools the official clients offer: lookups, silence, hanging up, and handing a task to the Bot's main agent.
     private static final Set<String> CALL_TOOLS=Set.of("recall_text_messages","search_conversations","stay_silent","end_the_call","send_task");
+    private static final String[] EVENT_ID_KEYS={"response_id","item_id","call_id"};
+    private static final Set<String> PRE_READY_EVENTS=Set.of("session.created","session.updated","conversation.created","conversation.item.created","conversation.item.added","error");
+    private static final Set<String> PROTOCOL_CLASSES=Set.of("invalid_request_error","server_error","authentication_error","rate_limit_error");
+    private static final Set<String> PROTOCOL_CODES=Set.of("internal_error","async_not_enabled","invalid_request_error","missing_tool_call_results");
+    private static final java.util.regex.Pattern SECRET_PATTERN=java.util.regex.Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]+");
+    private static final java.util.regex.Pattern TOOL_NAME_PATTERN=java.util.regex.Pattern.compile("[a-z_]{1,40}");
+    private static final java.util.regex.Pattern OUTPUT_FORMAT_PATTERN=java.util.regex.Pattern.compile("[a-z0-9/._-]{1,30}");
+    private static boolean isEventType(String s){
+        int n=s.length();if(n<1||n>64)return false;
+        for(int i=0;i<n;i++){char c=s.charAt(i);if(!((c>='a'&&c<='z')||c=='_'||c=='.'))return false;}
+        return true;
+    }
     private final Object callbackGuard=new Object();
     interface Backend {JSONObject request(String method,JSONObject body)throws Exception;}
     interface Wire {boolean send(String text);long queueSize();void cancel();}
@@ -56,6 +67,7 @@ public final class NativeVoiceSession {
     interface PcmCodec {String encode(byte[] pcm);byte[] decode(String text);}
     private final Backend backend;
     private final WireFactory wireFactory;
+    private final boolean usesRealWire;
     private final PcmCodec codec;
     private final String botId,botName;
     // "call-" and a UUID, as the official app mints it: the same id goes in harness tool requests, the call record and presence.
@@ -68,14 +80,13 @@ public final class NativeVoiceSession {
     private volatile java.util.concurrent.ScheduledFuture<?> startupDeadline;
     private final java.util.concurrent.ThreadPoolExecutor lookups=new java.util.concurrent.ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
             new java.util.concurrent.ArrayBlockingQueue<>(8));
-    private final java.util.concurrent.atomic.AtomicLong pendingBytes=new java.util.concurrent.atomic.AtomicLong();
     private final Semaphore pcmSlots=new Semaphore(32), eventSlots=new Semaphore(32);
     private final AtomicBoolean terminal=new AtomicBoolean(), started=new AtomicBoolean();
     private final Set<String> offered=new HashSet<>(), calls=new HashSet<>();
     // Pings detect a silently dead socket (for example a Wi-Fi handover) without a read timeout
     // that would also end quiet listening periods. VoiceService reports outright network loss sooner.
     // One client for every call, so its connection pool can hand a warmed connection to the socket.
-    private static final OkHttpClient HTTP=HttpClients.BASE.newBuilder().callTimeout(0,TimeUnit.SECONDS).connectTimeout(15,TimeUnit.SECONDS)
+    private static final OkHttpClient HTTP=new OkHttpClient.Builder().connectTimeout(15,TimeUnit.SECONDS)
             .readTimeout(0,TimeUnit.SECONDS).writeTimeout(15,TimeUnit.SECONDS).pingInterval(15,TimeUnit.SECONDS)
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build();
     private final OkHttpClient http=HTTP;
@@ -84,6 +95,7 @@ public final class NativeVoiceSession {
      * can skip DNS, TCP and TLS. OkHttp dials WebSockets over HTTP/1.1 from the same pool, so this
      * HEAD uses HTTP/1.1 too. Only a bare HEAD is sent; any failure just means a cold dial.
      */
+    static void networkChanged(){try{HTTP.connectionPool().evictAll();}catch(RuntimeException ignored){}}
     static void prewarm(){
         try{HTTP.newBuilder().protocols(java.util.Collections.singletonList(okhttp3.Protocol.HTTP_1_1)).build()
             .newCall(new Request.Builder().url("https://api.x.ai/").head().build()).enqueue(new okhttp3.Callback(){
@@ -96,11 +108,46 @@ public final class NativeVoiceSession {
     private boolean endingAnnounced;
     private JSONObject plan;
     private JSONObject preparedPlan,preparedCredential;
+    private boolean planDeferred,socketOpenWaitingPlan;
     interface StartupGuard {void check()throws Exception;}
     private StartupGuard startupGuard=()->{};
     void preparedStartup(JSONObject plan,JSONObject credential,StartupGuard guard)throws Exception {
         if(started.get())throw new IllegalStateException("Startup must precede start");
-        preparedPlan=new JSONObject(plan.toString());preparedCredential=new JSONObject(credential.toString());startupGuard=guard;
+        preparedPlan=new JSONObject(plan.toString());preparedCredential=new JSONObject(credential.toString());startupGuard=guard;planDeferred=false;
+    }
+    /** Opens the WebSocket immediately with the minted credential while VoiceCallHarnessSession finishes in parallel. */
+    void preparedCredential(JSONObject credential,StartupGuard guard)throws Exception {
+        if(started.get())throw new IllegalStateException("Startup must precede start");
+        preparedCredential=new JSONObject(credential.toString());startupGuard=guard;planDeferred=true;
+    }
+    /** Delivers the harness plan after preparedCredential() started dialing; sends session.update if the socket is already open. */
+    void providePlan(JSONObject rawPlan)throws Exception {
+        if(terminal.get())return;
+        if(!started.get()||!planDeferred)throw new IllegalStateException("Deferred plan requires preparedCredential");
+        if(rawPlan==null)throw new IllegalArgumentException("Missing plan");
+        JSONObject copy=new JSONObject(rawPlan.toString());
+        execute(()->{
+            if(plan!=null)return;
+            startupGuard.check();
+            plan=filterPlan(copy);
+            if(socketOpenWaitingPlan){socketOpenWaitingPlan=false;sendSessionUpdate();}
+        });
+    }
+    private JSONObject filterPlan(JSONObject raw)throws Exception {
+        JSONArray tools=raw.optJSONArray("tools");
+        JSONArray filtered=new JSONArray();StringBuilder dropped=new StringBuilder();
+        if(tools!=null)for(int i=0;i<tools.length();i++) {
+            JSONObject tool=tools.optJSONObject(i);
+            if(tool==null)continue;
+            String name=tool.optString("name","");
+            if(CALL_TOOLS.contains(name)){filtered.put(new JSONObject(tool.toString()));offered.add(name);}
+            else if(TOOL_NAME_PATTERN.matcher(name).matches())dropped.append(dropped.length()>0?" ":"").append(name);
+        }
+        // Server tools the watch can't serve, by name only: shows when Grok starts offering new ones.
+        if(dropped.length()>0)android.util.Log.i("GrokWearVoice","call_tools dropped="+dropped);
+        raw.put("tools",filtered);
+        if(raw.optString("instructions","").isEmpty())throw new IllegalArgumentException();
+        return raw;
     }
     private JSONArray historicalTurns=new JSONArray();
     private boolean historyAvailable=true,historySeeded;
@@ -109,38 +156,13 @@ public final class NativeVoiceSession {
     private final java.util.LinkedHashMap<String,JSONObject> spokenTurns=new java.util.LinkedHashMap<>();
     private String realtimeConversationId,assistantItem="",userItem="";
     private long connectedAtMs;
-    private int transcriptChars;
+    private int transcriptChars,droppedCallerLines;
+    /** The saved record's limits (HistoryCoordinator): about two hours of steady talk. */
+    static final int MAX_TURNS=1000,MAX_CHARS=120000,MAX_TURN_CHARS=8000;
     private final Set<String> currentReplyItems=new HashSet<>(),finalizedTurns=new HashSet<>();
     private boolean suppressReplyTranscript;
-    /** Estimate the audible prefix only for a single item with known playback progress. */
-    static String heardPrefix(String text,double fraction){
-        if(text==null||!Double.isFinite(fraction)||fraction<=0.02)return "";
-        String line=text.trim();
-        if(line.isEmpty()||line.endsWith("[interrupted]"))return line;
-        int end=fraction>=0.98?line.length():(int)(line.length()*fraction);
-        while(end>0&&end<line.length()&&!Character.isWhitespace(line.charAt(end)))end--;
-        String prefix=line.substring(0,end).trim();
-        return prefix.isEmpty()?"":prefix+" [interrupted]";
-    }
-    public void discardUnheardReply(){
-        double fraction=listener.heardFraction();
-        synchronized(historyGuard){
-            suppressReplyTranscript=true;
-            for(String id:currentReplyItems){
-                JSONObject turn=spokenTurns.get(id);
-                if(turn==null)continue;
-                String old=turn.optString("text");
-                String heard=currentReplyItems.size()==1?heardPrefix(old,fraction):"";
-                transcriptChars-=old.length();
-                if(!heard.isEmpty()&&heard.length()<=8000&&transcriptChars+heard.length()<=64000){
-                    try{turn.put("text",heard);transcriptChars+=heard.length();finalizedTurns.add(id);continue;}
-                    catch(org.json.JSONException ignored){}
-                }
-                spokenTurns.remove(id);finalizedTurns.remove(id);
-            }
-            currentReplyItems.clear();
-        }
-    }
+    /** A conservative omission: generated words not fully heard must not become shared memory. */
+    public void discardUnheardReply(){synchronized(historyGuard){suppressReplyTranscript=true;for(String id:currentReplyItems){finalizedTurns.remove(id);JSONObject old=spokenTurns.remove(id);if(old!=null)transcriptChars-=old.optString("text").length();}currentReplyItems.clear();}}
     private volatile boolean didConnect;
     /** Recent shared turns are context only; never execute/re-record them as new turns. */
     public NativeVoiceSession(BotAccount account,JSONObject selectedBot,JSONArray history,Listener listener){
@@ -216,8 +238,6 @@ public final class NativeVoiceSession {
                 .put("type",role.equals("user")?"input_text":"output_text").put("text",text)))));
         }return frames;
     }
-    private String lastCaptionId="";
-    private long lastCaptionNanos;
     private void captureTurn(JSONObject event,String who,boolean delta)throws Exception {
         String id=event.optString("item_id","");
         if(id.isEmpty()){
@@ -230,31 +250,35 @@ public final class NativeVoiceSession {
             if(who.equals("assistant")){if(suppressReplyTranscript)return;currentReplyItems.add(id);}
             JSONObject old=spokenTurns.get(id);if(delta&&old!=null)text=old.optString("text")+text;
             if(text.isBlank())return;int before=old==null?0:old.optString("text").length();
-            if((old==null&&spokenTurns.size()>=256)||text.length()>8000||transcriptChars-before+text.length()>64000)
-                throw new IllegalArgumentException("Transcript limit");
+            text=MessageText.cut(text,MAX_TURN_CHARS);
             transcriptChars+=text.length()-before;
             if(event.optString("type").endsWith(".done")||event.optString("type").endsWith(".completed"))finalizedTurns.add(id);
             spokenTurns.put(id,new JSONObject().put("id",id).put("speaker",who).put("text",text)
                 .put("atMs",old==null?System.currentTimeMillis():old.getLong("atMs")));
-        }
-        // Coalesce streaming captions on the watch. Final transcripts always pass through.
-        long now=System.nanoTime();
-        if(delta&&(!id.equals(lastCaptionId)||now-lastCaptionNanos>=150_000_000L)){
-            lastCaptionId=id;lastCaptionNanos=now;
-            caption(botName,text);
+            // A very long call keeps its newest words; reaching a limit must never end it.
+            while(spokenTurns.size()>MAX_TURNS||transcriptChars>MAX_CHARS){
+                java.util.Map.Entry<String,JSONObject> oldest=spokenTurns.entrySet().iterator().next();if(oldest.getKey().equals(id))break;
+                String gone=oldest.getValue().optString("text");transcriptChars-=gone.length();
+                if(finalizedTurns.remove(oldest.getKey())&&"user".equals(oldest.getValue().optString("speaker"))&&!gone.trim().isEmpty())droppedCallerLines++;
+                spokenTurns.remove(oldest.getKey());
+            }
         }
     }
     private volatile long received,protocolErrors;
     private volatile String lastProtocolClass="none",lastProtocolCode="none";
     private String activeResponseId="";
     private boolean interruptedReply,cancelRequested;
-    private long callerTurn;
-    private final Set<String> interruptedItems=new HashSet<>();
+    private long callerTurn;private int turnTools;
+    private final java.util.LinkedHashSet<String> interruptedItems=new java.util.LinkedHashSet<>();
     /** Fixed diagnostic tokens and counters only; never server messages, IDs or transcripts. */
     // Content-free call counters for the call_stop log line: sizes, counts and protocol event names only.
-    private volatile long pcmSent,speechStarts,audioOut,heard,toolCalls,toolsServed,toolsRefused;private volatile int tasksRelayed,relayedCallerLines;
+    private volatile long pcmSent,speechStarts,audioOut,heard,toolCalls,toolsServed,toolsRefused,replyAudioBytes,replyTextChars;
+    private int replyPeak;private double replySumSq;
+    /** Levels only, never the audio: the loudest sample and the energy of the Bot's reply so far. */
+    private void measure(byte[] pcm){for(int i=0;i+1<pcm.length;i+=2){int v=(short)((pcm[i]&0xff)|(pcm[i+1]<<8));int a=Math.abs(v);if(a>replyPeak)replyPeak=a;replySumSq+=(double)v*v;}}
+    private volatile int tasksRelayed,relayedCallerLines;
     /** Caller lines already handed to the Bot as a task; the end-of-call handoff skips them. */
-    public int relayedCallerLines(){return relayedCallerLines;}
+    public int relayedCallerLines(){synchronized(historyGuard){return Math.max(0,relayedCallerLines-droppedCallerLines);}}
     /** Who spoke last on this call, as the official clients read it from the call record. */
     private String lastSpeaker(){String who="";for(JSONObject turn:spokenTurns.values())who=turn.optString("speaker");return who;}
     private int finalizedCallerLines(){synchronized(historyGuard){int n=0;for(java.util.Map.Entry<String,JSONObject> e:spokenTurns.entrySet())if(finalizedTurns.contains(e.getKey())&&"user".equals(e.getValue().optString("speaker"))&&!e.getValue().optString("text").trim().isEmpty())n++;return n;}}private volatile int seeded,toolsOffered,instructionChars;private volatile String toolNames="",seedShape="";
@@ -295,7 +319,7 @@ public final class NativeVoiceSession {
             throw new IllegalArgumentException("Voice identifier limit");
     }
     private static void validateIdentifiers(JSONObject event){
-        for(String key:new String[]{"response_id","item_id","call_id"})validateIdentifier(event,key);
+        for(String key:EVENT_ID_KEYS)validateIdentifier(event,key);
         validateIdentifier(event.optJSONObject("response"),"id");
         validateIdentifier(event.optJSONObject("item"),"id");
         validateIdentifier(event.optJSONObject("conversation"),"id");
@@ -307,8 +331,8 @@ public final class NativeVoiceSession {
     private void interruptReply(){
         if(replyInFlight||listener.hasUnheardReplyAudio()){
             synchronized(historyGuard){
-                // Bounded by the same call-wide transcript item limit.
-                if(interruptedItems.size()+currentReplyItems.size()<=256)interruptedItems.addAll(currentReplyItems);
+                // Only the newest matter: late words come for the reply just interrupted.
+                interruptedItems.addAll(currentReplyItems);while(interruptedItems.size()>256)interruptedItems.remove(interruptedItems.iterator().next());
                 discardUnheardReply();
             }
         }
@@ -317,9 +341,9 @@ public final class NativeVoiceSession {
     private void protocolError(JSONObject event){
         JSONObject fault=event.optJSONObject("error");if(fault==null)fault=event;
         String kind=fault.optString("type","");
-        lastProtocolClass=Set.of("invalid_request_error","server_error","authentication_error","rate_limit_error").contains(kind)?kind:"unrecognized";
+        lastProtocolClass=PROTOCOL_CLASSES.contains(kind)?kind:"unrecognized";
         String code=fault.optString("code","");
-        lastProtocolCode=Set.of("internal_error","async_not_enabled","invalid_request_error","missing_tool_call_results").contains(code)?code:"unrecognized";
+        lastProtocolCode=PROTOCOL_CODES.contains(code)?code:"unrecognized";
         protocolErrors++;
         if(reconnecting&&!settingsAccepted){listener.onDiagnostic("call_reconnect refused class="+lastProtocolClass);droppedConversationId=null;redialLater();return;}
         // Our reply request was refused before any response started: free the line for the next one.
@@ -361,6 +385,7 @@ public final class NativeVoiceSession {
         if(startupTimeoutMillis<=0)throw new IllegalArgumentException("Startup deadline must be positive");
         this.startupTimeoutMillis=startupTimeoutMillis;
         this.backend=backend;this.listener=listener;this.codec=codec;
+        this.usesRealWire=factory==null;
         this.wireFactory=factory==null?this::openRealWire:factory;
         botId=selectedBot.optString("id","").trim();botName=selectedBot.optString("name","").trim();
         voiceId=selectedBot.optString("voiceId","");voiceLanguage=selectedBot.optString("voiceLanguage","");
@@ -384,33 +409,21 @@ public final class NativeVoiceSession {
     public void start() {
         if(!started.compareAndSet(false,true)||terminal.get())return;startedNanos=System.nanoTime();
         startupDeadline=startupWatchdog.schedule(()->fail("Grok voice did not become ready in time."),startupTimeoutMillis,TimeUnit.MILLISECONDS);
-        worker.schedule(this::limitReached,5,TimeUnit.MINUTES);
         execute(()->{
             if(botId.isEmpty()||botName.isEmpty()){fail("Choose a Grok Bot before starting voice.");return;}
             emit(()->listener.onState("Connecting · read-only voice preview"));
             try {
                 if(terminal.get())return;
                 startupGuard.check();
-                plan=preparedPlan!=null?preparedPlan:backend.request("VoiceCallHarnessSession",sessionRequest(botId,botName));
-                preparedPlan=null;
-                if(terminal.get())return;
-                JSONArray tools=plan.optJSONArray("tools");
-                JSONArray filtered=new JSONArray();StringBuilder dropped=new StringBuilder();
-                if(tools!=null)for(int i=0;i<tools.length();i++) {
-                    JSONObject tool=tools.optJSONObject(i);
-                    if(tool==null)continue;
-                    String name=tool.optString("name","");
-                    if(CALL_TOOLS.contains(name)){filtered.put(new JSONObject(tool.toString()));offered.add(name);}
-                    else if(name.matches("[a-z_]{1,40}"))dropped.append(dropped.length()>0?" ":"").append(name);
+                if(!planDeferred){
+                    JSONObject rawPlan=preparedPlan!=null?preparedPlan:backend.request("VoiceCallHarnessSession",sessionRequest(botId,botName));
+                    preparedPlan=null;
+                    if(terminal.get())return;
+                    plan=filterPlan(rawPlan);
                 }
-                // Server tools the watch can't serve, by name only: shows when Grok starts offering new ones.
-                if(dropped.length()>0)android.util.Log.i("GrokWearVoice","call_tools dropped="+dropped);
-                plan.put("tools",filtered);
-                if(plan.optString("instructions","").isEmpty())throw new IllegalArgumentException();
                 if(terminal.get())return;
                 JSONObject credential=preparedCredential!=null?preparedCredential:backend.request("MintSandVoiceCallSecret",new JSONObject());
                 preparedCredential=null;
-                if(terminal.get())return;
                 if(terminal.get())return;
                 startupGuard.check();
                 dial(credential,null);
@@ -441,7 +454,7 @@ public final class NativeVoiceSession {
         String secret=credential.optString("clientSecret","");
         String model=credential.optString("model","");
         if(credential.optLong("expiresAtUnixSeconds",0)<=System.currentTimeMillis()/1000)throw new IllegalArgumentException();
-        if(secret.isEmpty()||model.isEmpty()||!secret.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+"))throw new IllegalArgumentException();
+        if(secret.isEmpty()||model.isEmpty()||!SECRET_PATTERN.matcher(secret).matches())throw new IllegalArgumentException();
         HttpUrl url=voiceUrl(credential.getString("websocketUrl"),model);
         if(conversationId!=null)url=url.newBuilder().setQueryParameter("conversation_id",conversationId).build();
         if(terminal.get())return;
@@ -451,7 +464,11 @@ public final class NativeVoiceSession {
             public void opened(){if(!current())return;synchronized(historyGuard){if(terminal.get())return;
                 // The call started at its first connection; a redial must not move it, or the saved record's timing no longer adds up.
                 if(!didConnect){didConnect=true;connectedAtMs=System.currentTimeMillis();}if(openMs<0)openMs=sinceStart();}enqueueEvent(()->{if(current())NativeVoiceSession.this.opened();});}
-            public void message(String text){if(!current())return;if(text.length()>MAX_EVENT){fail("Voice returned an oversized event.");return;}enqueueEvent(()->{if(current())event(text);},text.length()*2L);}
+            public void message(String text){if(!current())return;if(text.length()>MAX_EVENT){fail("Voice returned an oversized event.");return;}
+                // Signal barge-in before queueing so any audio deltas already waiting on worker skip Base64 decode.
+                if(text.length()<512&&text.contains("\"input_audio_buffer.speech_started\""))interruptEpoch.incrementAndGet();
+                final long enqueuedEpoch=interruptEpoch.get();
+                enqueueEvent(()->{if(current())event(text,enqueuedEpoch);});}
             public void failed(Integer status){if(!current())return;
                 if(ending&&status==null){execute(()->{replyInFlight=false;announceEndingIfReady();});}
                 else if(reconnecting)execute(()->{if(current())redialLater();});
@@ -527,12 +544,13 @@ public final class NativeVoiceSession {
         if(reconnectAttempt>=reconnectAttempts){listener.onDiagnostic("call_reconnect gave_up attempts="+reconnectAttempt);disconnect(lostReason);return;}
         // An attempt that opened but died before confirmation must not leave audio admitted for the next socket.
         if(ready){ready=false;emit(()->listener.onState("Reconnecting"));}settingsSent=false;settingsAccepted=false;
-        long delay=NetBackoff.voice(reconnectAttempt,reconnectBaseMs,redialNow,Math.random());redialNow=false;
+        long delay=reconnectAttempt==0||redialNow?0:Math.min(10000,(long)(reconnectBaseMs*Math.pow(1.2,reconnectAttempt-1)));redialNow=false;
         reconnectAttempt++;long generation=++socketGeneration;listener.onDiagnostic("call_reconnect attempt="+reconnectAttempt+" delay_ms="+delay);
         Wire old=socket;if(old!=null)old.cancel();
         try{worker.schedule(()->{
             try{redials.execute(()->{
                 if(terminal.get()||!reconnecting||generation!=socketGeneration)return;
+                if(usesRealWire)prewarm();
                 try{JSONObject credential=(redialBackend!=null?redialBackend:backend).request("MintSandVoiceCallSecret",new JSONObject());
                     execute(()->{if(!reconnecting||generation!=socketGeneration)return;
                         try{startupGuard.check();}catch(Exception changed){fail(setupFailure(changed));return;}
@@ -565,14 +583,26 @@ public final class NativeVoiceSession {
         for(int i=settled.size()-1;i>=0&&kept.size()<20;i--){String text=settled.get(i).optString("text");if(text.isBlank())continue;if(chars+text.length()>12000)break;chars+=text.length();kept.add(0,new JSONObject().put("speaker",settled.get(i).optString("speaker")).put("text",text));}
         return historyFrames(new JSONArray(kept));
     }
+    /** The output format Grok confirms (type and rate only), to check it matches the 24 kHz the watch plays at. */
+    static String outputFormat(JSONObject e){
+        JSONObject session=e.optJSONObject("session"),audio=session==null?null:session.optJSONObject("audio");
+        JSONObject out=audio==null?null:audio.optJSONObject("output"),format=out==null?null:out.optJSONObject("format");
+        String type=format==null?"none":format.optString("type","none");if(!OUTPUT_FORMAT_PATTERN.matcher(type).matches())type="other";
+        return "session_output type="+type+" rate="+(format==null?-1:format.optInt("rate",-1));
+    }
     private void opened()throws Exception {
+        if(terminal.get())return;
+        if(plan==null){socketOpenWaitingPlan=true;return;}
+        sendSessionUpdate();
+    }
+    private void sendSessionUpdate()throws Exception {
         if(terminal.get())return;
         JSONObject format=new JSONObject().put("type","audio/pcm").put("rate",24000);
         JSONObject transcription=new JSONObject().put("model","grok-transcribe");if(!voiceLanguage.isEmpty())transcription.put("language_hint",voiceLanguage);
         JSONObject audio=new JSONObject().put("input",new JSONObject().put("format",format).put("transcription",transcription))
                 .put("output",new JSONObject().put("format",format).put("speed",voiceSpeed));
         instructionChars=plan.getString("instructions").length();JSONArray offered=plan.getJSONArray("tools");toolsOffered=offered.length();
-        StringBuilder names=new StringBuilder();for(int i=0;i<offered.length();i++){String name=offered.optJSONObject(i)==null?"":offered.optJSONObject(i).optString("name");if(name.matches("[a-z_]{1,40}")){if(names.length()>0)names.append(' ');names.append(name);}}toolNames=names.toString();
+        StringBuilder names=new StringBuilder();for(int i=0;i<offered.length();i++){String name=offered.optJSONObject(i)==null?"":offered.optJSONObject(i).optString("name");if(TOOL_NAME_PATTERN.matcher(name).matches()){if(names.length()>0)names.append(' ');names.append(name);}}toolNames=names.toString();
         String instructions=plan.getString("instructions")+"\n\n"+currentTimeSection(connectedAtMs>0?connectedAtMs:System.currentTimeMillis(),java.time.ZoneId.systemDefault());
         JSONObject session=new JSONObject().put("instructions",instructions)
                 .put("tools",plan.getJSONArray("tools")).put("turn_detection",new JSONObject().put("type","server_vad"))
@@ -586,18 +616,26 @@ public final class NativeVoiceSession {
             // A redial waits for Grok to confirm the settings and for the replay before audio flows again.
             if(!reconnecting)admitReady();}
     }
+    private final java.util.concurrent.atomic.AtomicLong interruptEpoch=new java.util.concurrent.atomic.AtomicLong();
     public void sendPcm(byte[] pcm) {
         if(pcm==null||pcm.length==0||pcm.length>16384||pcm.length%2!=0||terminal.get()||muted||ending)return;
-        if(!pcmSlots.tryAcquire())return; // Discard a late frame instead of losing the call.
+        if(!pcmSlots.tryAcquire()){fail("Microphone could not keep up with this voice connection.");return;}
         int peak=0;for(int i=0;i+1<pcm.length;i+=2){int sample=Math.abs((short)((pcm[i]&0xff)|(pcm[i+1]<<8)));if(sample>peak)peak=sample;}
         micFrames++;if(peak>micPeak)micPeak=peak;if(peak>=2000)loudFrames++;if(peak==0)zeroFrames++;
         byte[] copy=Arrays.copyOf(pcm,pcm.length);
         if(!execute(()->{
-            try {if(ready&&!muted&&!ending){send(new JSONObject().put("type","input_audio_buffer.append").put("audio",codec.encode(copy)));pcmSent+=copy.length;}}
+            try {if(ready&&!muted&&!ending){sendAudioAppend(codec.encode(copy));pcmSent+=copy.length;}}
             finally{Arrays.fill(copy,(byte)0);pcmSlots.release();}
         })){Arrays.fill(copy,(byte)0);pcmSlots.release();}
     }
-    public void cancelReply(){execute(()->cancelReplyNow());}
+    /** Builds the pure-ASCII audio append frame without JSONObject/LinkedHashMap/escaping/getBytes overhead. */
+    private void sendAudioAppend(String encoded){
+        if(reconnecting||terminal.get())return;
+        StringBuilder sb=new StringBuilder(46+encoded.length());
+        sb.append("{\"type\":\"input_audio_buffer.append\",\"audio\":\"").append(encoded).append("\"}");
+        sendRaw(sb.toString(),sb.length());
+    }
+    public void cancelReply(){interruptEpoch.incrementAndGet();execute(()->cancelReplyNow());}
     private void cancelReplyNow()throws Exception {
         interruptReply();
         emit(()->listener.onPlaybackInterrupted());
@@ -609,7 +647,8 @@ public final class NativeVoiceSession {
         boolean closing=value&&!muted;muted=value;
         // Like the official Android client: muting mid-sentence sends 600 ms of silence so Grok ends the turn.
         if(closing)execute(()->{if(ready&&callerSpeaking&&!ending&&!terminal.get()){byte[] silence=new byte[MUTE_SILENCE_BYTES/2];
-            for(int i=0;i<2;i++){send(new JSONObject().put("type","input_audio_buffer.append").put("audio",codec.encode(silence)));pcmSent+=silence.length;}}});
+            String encoded=codec.encode(silence);
+            for(int i=0;i<2;i++){sendAudioAppend(encoded);pcmSent+=silence.length;}}});
     }
     static final String LOST="Your watch lost its connection.";
     /** The network carrying this call disappeared; its socket cannot recover. */
@@ -617,38 +656,57 @@ public final class NativeVoiceSession {
     public void end(){finish("Call ended.",false);}
     /** Service acknowledges that the final native speech has actually left AudioTrack. */
     public void completeAfterPlayback(){execute(()->{if(ending&&!replyInFlight)finish("Grok ended the call.",false);});}
-    void finishAtLimit(){execute(this::limitReached);}
-    private boolean limitApplied;
-    private void limitReached(){
-        if(limitApplied||terminal.get())return;
-        limitApplied=true;
-        if(!replyInFlight&&!listener.hasUnheardReplyAudio()){finish("Call preview reached its five-minute limit.",false);return;}
-        requestGracefulEnd();
-        worker.schedule(()->finish("Call preview reached its five-minute limit.",false),60,TimeUnit.SECONDS);
-    }
     private void requestGracefulEnd(){
         if(ending)return;ending=true;muted=true;emit(()->listener.onState("finishing"));
         // Synthesis may deliver tens of seconds ahead of real-time playback. Do not cut
         // accepted PCM at an arbitrary wall-clock delay; the service acknowledges drain.
-        // At the call limit, playback has at most one extra minute.
+        // VoiceService ends a goodbye that never finishes (CallStatus.forgotten), and hanging up still works.
         announceEndingIfReady();
     }
     private void announceEndingIfReady(){
         if(ending&&!replyInFlight&&!endingAnnounced){endingAnnounced=true;emit(()->listener.onState("ending"));}
     }
 
-    private void event(String raw)throws Exception {
+    /**
+     * For large unescaped response.audio.delta / response.output_audio.delta frames, splices out the raw Base64
+     * delta before handing the tiny header JSON to JSONObject so JSONTokener doesn't copy 30 KB char-by-char.
+     * Falls back to full JSONObject(raw) on any escape, ambiguity, or non-audio event.
+     */
+    private static JSONObject parseEvent(String raw,String[] fastDelta)throws Exception {
+        if(raw.length()>128&&(raw.contains("\"response.audio.delta\"")||raw.contains("\"response.output_audio.delta\""))){
+            int key=raw.indexOf("\"delta\":\"");
+            if(key>=0&&raw.indexOf("\"delta\":",key+9)<0){
+                int start=key+9,end=raw.indexOf('"',start);
+                if(end>start){
+                    int esc=raw.indexOf('\\',start);
+                    if(esc<0||esc>=end){
+                        JSONObject header=new JSONObject(raw.substring(0,start)+raw.substring(end));
+                        String t=header.optString("type","");
+                        if(("response.audio.delta".equals(t)||"response.output_audio.delta".equals(t))&&header.has("delta")){
+                            fastDelta[0]=raw.substring(start,end);
+                            return header;
+                        }
+                    }
+                }
+            }
+        }
+        return new JSONObject(raw);
+    }
+
+    private void event(String raw,long enqueuedEpoch)throws Exception {
         int eventBytes=raw.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
         if(eventBytes>MAX_EVENT){fail("Voice returned an oversized event.");return;}
         received+=eventBytes;
-        JSONObject e=new JSONObject(raw);validateIdentifiers(e);String type=e.optString("type","");
-        String counted=type.matches("[a-z_.]{1,64}")?type:"other";synchronized(eventTypes){eventTypes.merge(counted,1,Integer::sum);}if(ready)eventsAfterReady++;
-        if(!ready&&!Set.of("session.created","session.updated","conversation.created","conversation.item.created","conversation.item.added","error").contains(type))return;
+        String[] fastDelta={null};
+        JSONObject e=parseEvent(raw,fastDelta);validateIdentifiers(e);String type=e.optString("type","");
+        String counted=isEventType(type)?type:"other";synchronized(eventTypes){eventTypes.merge(counted,1,Integer::sum);}if(ready)eventsAfterReady++;
+        if(!ready&&!PRE_READY_EVENTS.contains(type))return;
         switch(type) {
             case "conversation.created":
                 JSONObject conversation=e.optJSONObject("conversation");if(conversation!=null){String id=conversation.optString("id","");if(!id.isEmpty()&&id.length()<=256)synchronized(historyGuard){realtimeConversationId=id;}}break;
             case "session.created":break; // Created precedes acceptance of our actual settings.
             case "session.updated":if(updatedMs<0)updatedMs=sinceStart();
+                listener.onDiagnostic(outputFormat(e));
                 if(!settingsAccepted){settingsAccepted=true;
                     // Audio already flows; the account and Bot must still be the ones this call started with.
                     if(ready)try{startupGuard.check();}catch(Exception changed){fail(setupFailure(changed));break;}
@@ -659,7 +717,7 @@ public final class NativeVoiceSession {
                 JSONObject item=e.optJSONObject("item");if(item!=null&&pendingHistory.remove(item.optString("id","")))admitReady();break;
             case "input_audio_buffer.speech_started":
                 userItem="";callerSpoke=true;callerSpeaking=true;alreadySpoke=false;speechStarts++;
-                callerTurn++;toolReplyOwed=false;pendingLookups=0;interruptReply();
+                callerTurn++;turnTools=0;toolReplyOwed=false;pendingLookups=0;interruptReply();
                 // server_vad has already cancelled generation. Only stop local playback.
                 emit(()->listener.onSpeechStarted());break;
             case "input_audio_buffer.speech_stopped":callerSpeaking=false;speechStoppedNanos=System.nanoTime();emit(()->listener.onState("Thinking"));
@@ -669,26 +727,30 @@ public final class NativeVoiceSession {
                 try{worker.schedule(()->{if(terminal.get()||ending||reconnecting||callerSpeaking||replyInFlight||pendingLookups>0||callerTurn!=turn||responsesSeen!=seenBefore)return;
                     emit(()->listener.onState("speechidle"));},thinkingFallbackMs,TimeUnit.MILLISECONDS);}catch(java.util.concurrent.RejectedExecutionException ignored){}
                 break;
-            case "response.created":awaitingCreated=false;
+            case "response.created":awaitingCreated=false;replyAudioBytes=0;replyTextChars=0;replyPeak=0;replySumSq=0;
                 activeResponseId=responseId(e);interruptedReply=callerSpeaking;cancelRequested=false;responsesSeen++;
                 synchronized(historyGuard){assistantItem="";currentReplyItems.clear();suppressReplyTranscript=callerSpeaking;}
                 replyInFlight=true;announcedSpeaking=false;break;
             case "response.done":case "response.cancelled":
                 if(!belongsToCurrentReply(e))break;
+                // Counts and levels only. At the 24 kHz asked for, speech runs about 12 to 18 characters a second (far
+                // fewer would mean Grok sent another rate); the peak and average level show how loud Grok's voice arrives.
+                if(replyAudioBytes>0)listener.onDiagnostic("reply_audio ms_at_24k="+replyAudioBytes*1000/(2*24000)+" chars="+replyTextChars
+                    +" peak="+replyPeak+" rms_dbfs="+Math.round(20*Math.log10(Math.max(1e-9,Math.sqrt(replySumSq/(replyAudioBytes/2))/32768))));
                 replyInFlight=false;announcedSpeaking=false;
                 // A lookup still running will produce the spoken answer; keep showing Thinking.
                 if(ending)announceEndingIfReady();else{emit(()->listener.onState(pendingLookups>0?"Thinking":"speechidle"));payToolReply();}break;
             case "response.audio.delta":case "response.output_audio.delta":
-                if(!callerSpeaking&&!interruptedReply&&belongsToCurrentReply(e)){String encoded=e.optString("delta","");
+                if(enqueuedEpoch==interruptEpoch.get()&&!callerSpeaking&&!interruptedReply&&belongsToCurrentReply(e)){String encoded=fastDelta[0]!=null?fastDelta[0]:e.optString("delta","");
                     if(!encoded.isEmpty()){byte[] pcm=codec.decode(encoded);
-                        if(pcm.length%2!=0)throw new IllegalArgumentException();alreadySpoke=true;receiptOwed=false;audioOut+=pcm.length;
+                        if(pcm.length%2!=0)throw new IllegalArgumentException();alreadySpoke=true;receiptOwed=false;audioOut+=pcm.length;replyAudioBytes+=pcm.length;measure(pcm);
                         if(speechStoppedNanos!=0){lastTtfaMs=(System.nanoTime()-speechStoppedNanos)/1_000_000;maxTtfaMs=Math.max(maxTtfaMs,lastTtfaMs);speechStoppedNanos=0;}
                         if(!announcedSpeaking){announcedSpeaking=true;emit(()->listener.onState("Speaking"));}emit(()->listener.onAudio(pcm));}}
                 break;
             case "conversation.item.input_audio_transcription.updated":case "conversation.item.input_audio_transcription.completed":
                 if(type.endsWith(".completed"))heard++;captureTurn(e,"user",false);caption("You",e.optString("transcript",""));break;
             case "response.audio_transcript.delta":case "response.output_audio_transcript.delta":
-                if(!interruptedReply&&belongsToCurrentReply(e)&&!interruptedItems.contains(e.optString("item_id","")))captureTurn(e,"assistant",true);break;
+                if(!interruptedReply&&belongsToCurrentReply(e)&&!interruptedItems.contains(e.optString("item_id",""))){replyTextChars+=e.optString("delta","").length();captureTurn(e,"assistant",true);}break;
             case "response.audio_transcript.done":case "response.output_audio_transcript.done":
                 if(!interruptedReply&&belongsToCurrentReply(e)&&!interruptedItems.contains(e.optString("item_id",""))){captureTurn(e,"assistant",false);caption(botName,e.optString("transcript",""));
                     // A new turn since the news came in: the caller has heard it.
@@ -731,7 +793,7 @@ public final class NativeVoiceSession {
         JSONObject greeting=plan.optJSONObject("greeting");String direction=greeting==null?"":greeting.optString("direction","");
         if(!direction.isBlank())requestReply(direction);
     }
-    private void caption(String who,String text){if(!text.isBlank())emit(()->listener.onCaption(who,text.substring(0,Math.min(text.length(),8000))));}
+    private void caption(String who,String text){if(!text.isBlank())emit(()->listener.onCaption(who,MessageText.cut(text,8000)));}
     private void requestReply(String instructions)throws Exception {
         JSONObject response=new JSONObject();
         if(instructions!=null&&!instructions.isBlank())response.put("instructions",instructions);
@@ -742,7 +804,8 @@ public final class NativeVoiceSession {
         String id=e.optString("call_id",""),name=e.optString("name","");toolCalls++;
         if(id.isEmpty()){fail("Grok returned a tool call without an identifier.");return;}
         if(calls.contains(id))return; // One execution per function-call ID, including refusals.
-        if(calls.size()>=128){finish("Call preview reached its tool limit.",false);return;}
+        // A Bot stuck in a loop of lookups; the count starts again when the caller speaks.
+        if(++turnTools>128){finish("Call preview reached its tool limit.",false);return;}
         calls.add(id);
         if(!CALL_TOOLS.contains(name)||!offered.contains(name)) {
             toolResultWithReply(id,new JSONObject().put("error","This watch can't do that action."));return;
@@ -768,7 +831,7 @@ public final class NativeVoiceSession {
                     }
                     Object output=result.opt("output");toolsServed++;
                     // An accepted task owes the caller a receipt, and its caller lines must not be handed off again after the call.
-                    if("send_task".equals(name)&&output instanceof JSONObject&&"accepted".equals(((JSONObject)output).optString("relay"))){receiptOwed=true;tasksRelayed++;relayedCallerLines=finalizedCallerLines();}
+                    if("send_task".equals(name)&&output instanceof JSONObject&&"accepted".equals(((JSONObject)output).optString("relay"))){receiptOwed=true;tasksRelayed++;synchronized(historyGuard){relayedCallerLines=droppedCallerLines+finalizedCallerLines();}}
                     toolOutput(id,output==null?new JSONObject():output);
                     if(requestedTurn==callerTurn&&(!(output instanceof JSONObject)||!"silent".equals(((JSONObject)output).optString("plan","")))){toolReplyOwed=true;payToolReply();}
                     else settleIfQuiet();
@@ -809,10 +872,13 @@ public final class NativeVoiceSession {
             JSONObject item=frame.optJSONObject("item");
             if(item!=null&&"function_call_output".equals(item.optString("type"))&&heldOutputs.size()<16)heldOutputs.add(frame);
             return;}
-        Wire ws=socket;
         if(terminal.get())return;
         String text=frame.toString();
-        int bytes=text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        sendRaw(text,text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+    }
+    private void sendRaw(String text,int bytes){
+        Wire ws=socket;
+        if(terminal.get())return;
         if(ws==null||bytes>MAX_QUEUE){fail("Grok voice could not keep up with the connection.");return;}
         // A full outgoing queue or a refused send means the socket is no longer draining:
         // on a watch that is a lost network far more often than a slow encoder.
@@ -824,17 +890,10 @@ public final class NativeVoiceSession {
         try {worker.execute(()->{if(terminal.get())return;try{work.run();}catch(Exception ignored){fail("Grok voice could not process this call safely.");}});return true;}
         catch(java.util.concurrent.RejectedExecutionException ignored){return false;}
     }
-    private void enqueueEvent(Work work){enqueueEvent(work,0);}
-    private void enqueueEvent(Work work,long bytes) {
+    private void enqueueEvent(Work work) {
         if(terminal.get())return;
         if(!eventSlots.tryAcquire()){fail("Grok voice returned events faster than this watch could process.");return;}
-        if(pendingBytes.addAndGet(bytes)>4L*1024*1024){
-            pendingBytes.addAndGet(-bytes);eventSlots.release();
-            fail("Voice event buffer is full.");return;
-        }
-        if(!execute(()->{try{work.run();}finally{pendingBytes.addAndGet(-bytes);eventSlots.release();}})){
-            pendingBytes.addAndGet(-bytes);eventSlots.release();
-        }
+        if(!execute(()->{try{work.run();}finally{eventSlots.release();}}))eventSlots.release();
     }
     private void emit(Runnable callback){synchronized(callbackGuard){if(!terminal.get())callback.run();}}
     private void cancelStartupDeadline(){

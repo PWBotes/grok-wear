@@ -1,27 +1,45 @@
-# Grok Wear 0.8.2-pw
+# Grok Wear 0.9.0-pw
 
-This Wear OS build uses upstream v0.8.2 (d9f800b) and the OPPO Watch X changes from PWBotes/grok-wear micfix7 (c414e6c). The original 0.8.0-pw source was unavailable. Additional behavior was reconstructed from that installed APK. The source archive excludes signing keys, watch data and build outputs.
+This personal Wear OS build merges upstream `maplenk/grok-wear` **v0.9.0** (`b4f7d2f`) and keeps only the `0.8.2-pw` enhancements that remain relevant and do not alter official defaults. Every setting defaults to official v0.9.0 behavior.
 
-## Audio and display
+## Adopted or superseded upstream in v0.9.0 (removed from fork diff)
 
-- Microphone defaults to Auto. It tries voice recognition, plain mic and call audio in order. If a source fails or initially returns digital silence, the next one is tried. A fixed source stays selected.
-- Mic boost defaults to Auto. High helps quiet raw microphones. Off bypasses digital gain. The Call source uses platform processing.
-- Interrupt by voice defaults to off. With a raw microphone and audible speaker output, the app suppresses echo during playback and for 400 ms afterwards. Tap the face to interrupt. Turn on voice interruption to speak over replies.
-- Voice volume defaults to Loud (+9 dB). Max adds 15 dB. Normal removes the boost. The boost applies to watch media playback and switches off for headsets. Silent replies and Match watch sound still control muting.
-- Keep screen on defaults to on for foreground calls. This app preference is independent of the Android developer setting for charging.
-- The custom launcher icon is white. During calls tap a caption or the Transcript heading below the controls to read the live transcript. Upstream supplies the after-call summary and Last call view.
-- At five minutes the microphone stops. A reply in progress can finish playing for up to one extra minute. Interrupted text in shared history may include an estimated prefix marked [interrupted].
+- **Raw microphones & automatic gain**: Upstream v0.9.0 adopted `MicSource` (`Call audio` / `Voice recognition` / `Plain mic`), `MicGain` (4×–12×), and the 400 ms speaker echo gate.
+- **Speaker loudness boost**: Upstream added `+10 dB` `LoudnessEnhancer` on watch speaker with live audio output switching (`AudioRoute`).
+- **Live in-call captions & Ambient Mode**: Upstream replaced the call screen with scrollable live captions (`CaptionPane`), dimmed Always-On calls (`AmbientCall`), and unlimited call length (10 min silence timeout).
+- **App icon selector**: Upstream added **Settings → App icon** (`Face`, `White bubble`, `Orange bubble`), defaulting to the black-and-white Bot face.
+- **Chat scroll anchoring & lazy HTTP**: Upstream added `BotPagerView`, `ChatScrollAnchor`, and lazy OkHttp startup.
 
-## Chat and network behavior
+> **Upgrading from `0.8.2-pw` on OPPO Watch X / OnePlus Watch 3:** Upstream `MicSource` maps `0 = Call audio, 1 = Voice recognition, 2 = Plain mic` (previously `0 = Auto, 1 = Call, 2 = Voice recognition`). After upgrading, open **Settings → Microphone** once to confirm **Voice recognition** is selected.
 
-The watch matches sent messages by nonce where available, preserves missing fields in partial roster updates and restores common page positions. It shares connections for sign-in, account and voice requests, clears idle connections on network changes, and staggers retries. Call audio and event queues are bounded. The GrokWearMic diagnostic tag contains numeric level and routing information.
+## Remaining PW additions (all official-compatible defaults)
 
-## Building and upgrading
+- **Mic boost** (**Settings → Microphone → Mic boost**): `Auto` *(default, 4×–12× matching upstream)*, `High` (8×–20× for very quiet raw mics), or `Off` (1× pass-through).
+- **Interrupt by voice** (**Settings → Microphone → Interrupt by voice**): `Off` *(default, preserves the 400 ms speaker echo gate)*. Turn on to keep raw mics live while the Bot speaks.
+- **Voice volume** (**Settings → Voice volume**): `Loud` *(default, +10 dB matching upstream)*, `Max` (+15 dB), or `Normal` (0 dB). Applies to watch speaker only (never headsets) and falls back to software PCM limiting if `LoudnessEnhancer` is unavailable on the watch.
+- **Keep screen on** (**Settings → Keep screen on**): `Off` *(default, preserves v0.9.0 dimmed `AmbientCall` Ambient Mode)*. Turn on to keep the call screen bright (`FLAG_KEEP_SCREEN_ON`) during active calls.
+- **Mid-call raw-mic silence-collapse watchdog**: Invisible safeguard for raw mics only; if a previously active raw microphone drops to digital silence for 4 s while unmuted and not playing, `NativeAudio` restarts the recorder (up to 3 times) and lets the 1.5 s probe fall back to Call audio if silence persists.
+- **Nonce-first chat matching (`ChatSync`)**: Preserves `clientNonce` on normalized user transcript rows so duplicate text messages (`"OK"`, `"Yes"`) match the right send, and preserves non-blank Bot name and avatar fields during partial live roster updates.
 
-Run `gradlew.bat :app:testDebugUnitTest :app:assembleRelease` with JDK 17 and Android SDK 36. The package is `si.zya.grokwear` with version code 61. Keep the signing key for subsequent upgrades. Without release signing credentials Gradle uses this PC's Android debug key for personal use.
+## On-watch updates (`grokwear.dev-env.online`)
 
-The in-app version check compares against upstream GitHub releases. Those releases omit PW changes and have a different signature. Merge future upstream changes into this branch, increment versionCode and build with the same signing key.
+- **Settings → Check for updates** (and the automatic daily check when **Update check** is on) checks `https://grokwear.dev-env.online/releases/latest.json` anonymously — no account, chat, token, or device identifiers are sent.
+- Downloads are verified fail-closed before invoking Android's package installer:
+  - HTTPS-only on `grokwear.dev-env.online` under `/releases/*.apk` with redirects disabled.
+  - Bounded size (≤ 32 MiB) and exact 64-hex SHA-256 verification into `cacheDir/updates/`.
+  - Pre-install archive check confirming `si.zya.grokwear`, non-downgrade `versionCode`, and matching signing certificate SHA-256 against the currently installed APK.
+  - Launches via `FileProvider` (`ACTION_VIEW`) with `PackageInstaller.Session` fallback for Wear OS builds without an APK `ACTION_VIEW` handler.
+- Upstream GitHub release checks (`UpdateCheck`) remain intact as a fallback notice whenever an official upstream base release is ahead of this build.
 
-## Watch checks
+## Building and publishing
 
-After sign-in, verify normal speech, interruption by tap and by voice, mute and unmute, speaker and headset switching, vibrate mode, offline recovery, and transcript delivery. Verify the screen returns to its usual timeout after hanging up.
+- Package: `si.zya.grokwear` (`versionCode = 62`, `versionName = 0.9.0-pw`).
+- Build & verify with JDK 17 and Android SDK 37:
+  ```bash
+  ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+  ```
+- Publish a signed release to `https://grokwear.dev-env.online`:
+  ```bash
+  ./scripts/publish-release.sh app/build/outputs/apk/release/app-release.apk "Changelog line 1" "Changelog line 2"
+  ```
+- Keep the same signing key (`keystore.properties` or `GROKWEAR_*` env vars, or consistent local key for personal builds) so on-watch upgrades pass signature verification.
