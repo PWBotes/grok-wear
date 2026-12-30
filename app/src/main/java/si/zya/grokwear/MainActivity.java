@@ -836,7 +836,7 @@ public class MainActivity extends Activity {
         JSONObject primary=primaryBot();java.util.List<JSONObject> pinned=pinnedBots(primary);
         if(!pinned.isEmpty())markPinHintDone();
         String update=updateOut();
-        if(!update.isEmpty())action(getString(R.string.settings_update_available,update),()->openUpdate(screen));
+        if(!update.isEmpty())action(getString(serverUpdateReady()||preview?R.string.settings_update_available:R.string.settings_official_update,update),()->openUpdate(screen,!serverUpdateReady()));
         if(pickToCall)label(getString(R.string.bots_choose_to_call),12,WHITE);
         else if(!preview&&preferencesKnown&&bots.length()>0&&primary==null)label(getString(R.string.bots_no_main),12,SECONDARY);
         if(primary!=null)botChip(primary.optString("name",getString(R.string.bot_unnamed)),BLUE,()->primaryAction(primary,pickToCall),primary);
@@ -891,6 +891,7 @@ public class MainActivity extends Activity {
     private java.util.Set<String> uiSet(String key){try{return new java.util.HashSet<>(getSharedPreferences("grokwear_ui",MODE_PRIVATE).getStringSet(key,java.util.Collections.emptySet()));}catch(RuntimeException unavailable){return new java.util.HashSet<>();}}
     private void toggleUiSet(String key,String value){java.util.Set<String> set=uiSet(key);if(!set.remove(value))set.add(value);
         try{getSharedPreferences("grokwear_ui",MODE_PRIVATE).edit().putStringSet(key,set).apply();}catch(RuntimeException ignored){}}
+    private boolean serverUpdateReady(){return !preview&&SelfUpdate.available(this)!=null;}
     private String updateOut(){
         if(preview)return previewUpdate;
         SelfUpdate.ReleaseInfo pw=SelfUpdate.available(this);
@@ -977,13 +978,11 @@ public class MainActivity extends Activity {
             }
             if(!updateDownloading&&!updateChecking)SettingsRows.actionRow(this,body,getString(R.string.update_check_again),R.drawable.ic_m_refresh,Look.onSurface,()->{navigation++;checkForSelfUpdate();});
         }else if(!upstream.isEmpty()){
-            title(getString(R.string.update_title,upstream));
-            android.util.DisplayMetrics shape=getResources().getDisplayMetrics();gap(3);
-            ImageView code=new ImageView(this);code.setContentDescription(getString(R.string.update_qr_description,upstream));
-            int size=drawDenseQr(code,UpdateCheck.page(upstream),(int)(Math.min(shape.heightPixels,shape.widthPixels)*.6f));
-            body.addView(code,new LinearLayout.LayoutParams(size,size));gap(4);
-            label(getString(R.string.update_text),12,SECONDARY);
-            if(!updateStatus.isEmpty()){gap(2);label(updateStatus,Look.BODY_S,SECONDARY);}
+            title(getString(R.string.update_official_title,upstream));
+            label(getString(R.string.settings_version,BuildConfig.VERSION_NAME),Look.BODY_S,SECONDARY);gap(4);
+            TextView info=label(getString(R.string.update_official_text),Look.BODY_S,WHITE);info.setPadding(dp(8),0,dp(8),0);
+            if(!updateStatus.isEmpty()){gap(4);label(updateStatus,Look.BODY_S,SECONDARY);}
+            gap(4);
             if(!updateChecking)SettingsRows.actionRow(this,body,getString(R.string.update_check_again),R.drawable.ic_m_refresh,Look.primary,()->{navigation++;checkForSelfUpdate();});
         }else{
             title(getString(updateChecking?R.string.update_checking:R.string.update_current));
@@ -2680,7 +2679,8 @@ public class MainActivity extends Activity {
         BotAvatarView face=newAvatar(botName,selectedMetadata);face.state("ready",accent(),0);face.running(false);
         SettingsRows.botHeader(this,body,face,botName);
         String update=updateOut();
-        if(!update.isEmpty())SettingsRows.actionRow(this,body,getString(R.string.settings_update_get,update),R.drawable.ic_m_refresh,Look.primary,()->{navigation++;openUpdate("settings");});
+        boolean pwReady=serverUpdateReady()||preview;
+        if(!update.isEmpty())SettingsRows.actionRow(this,body,getString(pwReady?R.string.settings_update_get:R.string.settings_official_update,update),R.drawable.ic_m_refresh,Look.primary,()->{navigation++;openUpdate("settings",!pwReady);});
         botVoiceSettings();
         listHeader(getString(R.string.settings_title));
         boolean listHome=homeShowsList();
@@ -2699,7 +2699,7 @@ public class MainActivity extends Activity {
         boolean keepScreen=MicSource.keepScreenOn(this);
         switchRow(getString(R.string.settings_keep_screen_on),getString(keepScreen?R.string.settings_keep_screen_on_on:R.string.settings_keep_screen_on_off),keepScreen,R.drawable.ic_m_visibility,()->{MicSource.setKeepScreenOn(this,!keepScreen);render();});
         boolean checking=UpdateCheck.enabled(this);
-        switchRow(getString(R.string.settings_update_check),!checking?getString(R.string.settings_update_check_off):update.isEmpty()?getString(R.string.settings_update_check_on):getString(R.string.settings_update_available,update),checking,R.drawable.ic_m_refresh,()->{UpdateCheck.setEnabled(this,!checking);if(checking){SelfUpdate.forget(this);}else{Runnable cb=()->{if(visible&&screen.equals("settings"))render();};UpdateCheck.maybeCheck(this,cb);SelfUpdate.maybeCheck(this,cb);}render();});
+        switchRow(getString(R.string.settings_update_check),!checking?getString(R.string.settings_update_check_off):update.isEmpty()?getString(R.string.settings_update_check_on):getString(pwReady?R.string.settings_update_available:R.string.settings_official_update,update),checking,R.drawable.ic_m_refresh,()->{UpdateCheck.setEnabled(this,!checking);if(checking){SelfUpdate.forget(this);}else{Runnable cb=()->{if(visible&&screen.equals("settings"))render();};UpdateCheck.maybeCheck(this,cb);SelfUpdate.maybeCheck(this,cb);}render();});
         SelfUpdate.ReleaseInfo pwUpdate=preview?null:SelfUpdate.cachedNewer(this);
         choiceRow(getString(R.string.settings_check_updates),pwUpdate!=null?getString(R.string.settings_update_available,pwUpdate.versionName):getString(R.string.settings_version,BuildConfig.VERSION_NAME),R.drawable.ic_m_refresh,null,()->openUpdate("settings",true));
         boolean captions=captionsSetting();

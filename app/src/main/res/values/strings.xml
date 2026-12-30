@@ -64,11 +64,12 @@
     <string name="settings_keep_screen_on_off">Dims into Ambient Mode during calls</string>
     <string name="settings_update_check">Update check</string>
     <string name="settings_update_check_off">Won’t look for new versions</string>
-    <string name="settings_update_check_on">Checks once a day. Nothing about you is sent.</string>
+    <string name="settings_update_check_on">Checks your server and official releases once a day.</string>
     <string name="settings_check_updates">Check for updates</string>
     <!-- %1$s: the newer version, such as 0.7.9 -->
     <string name="settings_update_available">Grok Wear %1$s is out</string>
     <string name="settings_update_get">Update to %1$s</string>
+    <string name="settings_official_update">Official %1$s is out</string>
     <string name="settings_captions">Captions in calls</string>
 <string name="settings_captions_on">Words appear as the Bot speaks</string>
 <string name="settings_captions_off">Face only. Silent replies still show captions</string>
@@ -242,6 +243,9 @@
     <string name="update_install_now">Install %1$s</string>
     <string name="update_allow_install">Allow &amp; install</string>
     <string name="update_check_again">Check again</string>
+    <!-- %1$s: official upstream version, such as 0.9.2 -->
+    <string name="update_official_title">Official %1$s is out</string>
+    <string name="update_official_text">A new official release is available. Merge and publish it to grokwear.dev-env.online, then tap Check again to install it here.</string>
 
     <!-- Fixing account access on the phone -->
     <string name="access_title">Open on your phone</string>

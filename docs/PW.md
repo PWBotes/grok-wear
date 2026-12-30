@@ -29,11 +29,11 @@ This personal Wear OS build merges upstream `maplenk/grok-wear` **v0.9.1** (`dab
   - Bounded size (≤ 32 MiB) and exact 64-hex SHA-256 verification into `cacheDir/updates/`.
   - Pre-install archive check confirming `si.zya.grokwear`, non-downgrade `versionCode`, and matching signing certificate SHA-256 against the currently installed APK.
   - Launches via `FileProvider` (`ACTION_VIEW`) with `PackageInstaller.Session` fallback for Wear OS builds without an APK `ACTION_VIEW` handler.
-- Upstream GitHub release checks (`UpdateCheck`) remain intact as a fallback notice whenever an official upstream base release is ahead of this build.
+- Upstream GitHub release checks (`UpdateCheck`) remain active as a text-only heads-up (`Official X.Y.Z is out`, with no QR code) whenever an official upstream release is ahead of this build, so you know when to merge and publish a new build to `grokwear.dev-env.online`.
 
 ## Building and publishing
 
-- Package: `si.zya.grokwear` (`versionCode = 64`, `versionName = 0.9.1-pw`).
+- Package: `si.zya.grokwear` (`versionCode = 65`, `versionName = 0.9.1-pw2`).
 - Build & verify with JDK 17 and Android SDK 37:
   ```bash
   ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
