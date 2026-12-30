@@ -96,7 +96,7 @@ public class PwFeaturesTest {
     }
 
     @Test public void upstreamVersionsIgnorePwSuffix(){
-        assertEquals("",UpdateCheck.newer("v0.9.0","0.9.0-pw"));
-        assertEquals("0.9.1",UpdateCheck.newer("v0.9.1","0.9.0-pw"));
+        assertEquals("",UpdateCheck.newer("v0.9.1","0.9.1-pw"));
+        assertEquals("0.9.2",UpdateCheck.newer("v0.9.2","0.9.1-pw"));
     }
 }

@@ -1,6 +1,6 @@
-# Grok Wear 0.9.0-pw
+# Grok Wear 0.9.1-pw
 
-This personal Wear OS build merges upstream `maplenk/grok-wear` **v0.9.0** (`b4f7d2f`) and keeps only the `0.8.2-pw` enhancements that remain relevant and do not alter official defaults. Every setting defaults to official v0.9.0 behavior.
+This personal Wear OS build merges upstream `maplenk/grok-wear` **v0.9.1** (`dab6db3`) and keeps only the PW enhancements that remain relevant and do not alter official defaults. Every setting defaults to official v0.9.1 behavior.
 
 ## Adopted or superseded upstream in v0.9.0 (removed from fork diff)
 
@@ -33,7 +33,7 @@ This personal Wear OS build merges upstream `maplenk/grok-wear` **v0.9.0** (`b4f
 
 ## Building and publishing
 
-- Package: `si.zya.grokwear` (`versionCode = 62`, `versionName = 0.9.0-pw`).
+- Package: `si.zya.grokwear` (`versionCode = 64`, `versionName = 0.9.1-pw`).
 - Build & verify with JDK 17 and Android SDK 37:
   ```bash
   ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease

@@ -62,10 +62,11 @@ fi
 echo "Verifying APK signature..."
 "$APKSIGNER" verify --min-sdk-version 30 --print-certs "$APK_SRC"
 
-BADGING="$("$AAPT2" dump badging "$APK_SRC" | head -n 5)"
-PKG_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)"
-VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
-VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+BADGING="$("$AAPT2" dump badging "$APK_SRC")"
+PKG_LINE="$(awk '/^package: /{print}' <<<"$BADGING")"
+PKG_NAME="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$PKG_LINE")"
+VERSION_CODE="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<<"$PKG_LINE")"
+VERSION_NAME="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<<"$PKG_LINE")"
 
 if [[ "$PKG_NAME" != "$EXPECTED_PKG" ]]; then
     echo "Error: Expected package '$EXPECTED_PKG', got '$PKG_NAME'." >&2
